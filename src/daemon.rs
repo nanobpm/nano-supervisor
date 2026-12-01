@@ -129,7 +129,7 @@ pub async fn run(opts: DaemonOptions) -> Result<()> {
     // no-follow hardening still inspects the real on-disk structure later).
     let runs_dir = crate::safecwd::normalize_run_path(&opts.runs_dir)
         .context("resolving absolute daemon runs-dir")?;
-    if let Some(w) = state::whitespace_warning(&runs_dir) {
+    if let Some(w) = state::whitespace_warning(&runs_dir, state::DAEMON_WHITESPACE_REMEDY) {
         log(&format!("warning: {w}"));
     }
 

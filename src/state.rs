@@ -100,7 +100,7 @@ struct Config {
 /// defaults to the legacy macOS path; the legacy-dir fallback here keeps both
 /// reading the same `config.json` on existing installs.
 pub fn state_home() -> Option<PathBuf> {
-    resolve_state_home(&env_lookup, cfg!(target_os = "macos"), &|p| p.is_dir())
+    resolve_state_home(&env_lookup, cfg!(target_os = "macos"), &|p| p.exists())
 }
 
 /// Root under which agent job workspaces (`agent-runs/…`) are created:
@@ -125,15 +125,26 @@ pub fn path_has_whitespace(path: &std::path::Path) -> bool {
 
 /// Startup warning text for a workspace root containing whitespace, or `None`
 /// when the path is space-free.
-pub fn whitespace_warning(path: &std::path::Path) -> Option<String> {
+/// `remedy` names how to change the root for the calling command (the worker
+/// honours `C8CTL_NANO_HOME`; the daemon only `--runs-dir`).
+pub fn whitespace_warning(path: &std::path::Path, remedy: &str) -> Option<String> {
     path_has_whitespace(path).then(|| {
         format!(
             "agent workspace root {} contains whitespace, which breaks many builds agents run; \
-             set C8CTL_NANO_HOME (or --runs-dir) to a path without spaces",
+             {remedy}",
             path.display()
         )
     })
 }
+
+/// Remedy text for `c8ctl nano work`, whose workspace root follows `C8CTL_NANO_HOME`.
+pub const WORK_WHITESPACE_REMEDY: &str =
+    "set C8CTL_NANO_HOME (or --runs-dir) to a path without spaces";
+/// Remedy text for the daemon, whose runs dir is controlled only by `--runs-dir`.
+pub const DAEMON_WHITESPACE_REMEDY: &str = "pass --runs-dir with a path without spaces";
+
+/// State files whose presence marks a directory as holding c8ctl-nano state.
+const STATE_FILES: &[&str] = &["config.json", "connection.json"];
 
 fn env_lookup(key: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(key).filter(|v| !v.is_empty())
@@ -158,15 +169,19 @@ fn resolve_workspace_home(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> O
 fn resolve_state_home(
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
     macos: bool,
-    is_dir: &dyn Fn(&std::path::Path) -> bool,
+    exists: &dyn Fn(&std::path::Path) -> bool,
 ) -> Option<PathBuf> {
     if let Some(o) = env("C8CTL_NANO_HOME") {
         return Some(PathBuf::from(o));
     }
     let new = default_data_home(env)?;
-    if macos && !is_dir(&new) {
+    // Key on state FILES, not the directory: worker workspaces are created
+    // under the new dir (`agent-runs/…`), so its mere existence must not flip
+    // an existing install away from its legacy hires/pin.
+    let has_state = |d: &std::path::Path| STATE_FILES.iter().any(|f| exists(&d.join(f)));
+    if macos && !has_state(&new) {
         let legacy = legacy_macos_state_home(std::path::Path::new(&env("HOME")?));
-        if is_dir(&legacy) {
+        if has_state(&legacy) {
             return Some(legacy);
         }
     }
@@ -350,13 +365,26 @@ mod tests {
     fn legacy_macos_dir_keeps_config_but_not_workspaces() {
         let env = env_of(&[("HOME", "/Users/ab")]);
         let legacy = PathBuf::from("/Users/ab/Library/Application Support/c8ctl-nano");
-        let l2 = legacy.clone();
+        let l2 = legacy.join("config.json");
         let st = resolve_state_home(&env, true, &move |p| p == l2.as_path()).unwrap();
+        assert_eq!(st, legacy);
+        // A connection pin alone also keeps the legacy dir selected.
+        let l3 = legacy.join("connection.json");
+        let st = resolve_state_home(&env, true, &move |p| p == l3.as_path()).unwrap();
+        assert_eq!(st, legacy);
+        // Regression: creating workspaces under the new root (the dir and
+        // `agent-runs/` exist, but no state files) must not switch away.
+        let new = PathBuf::from("/Users/ab/.local/share/c8ctl-nano");
+        let (n2, l4) = (new.clone(), legacy.join("config.json"));
+        let st = resolve_state_home(&env, true, &move |p| {
+            p == n2.as_path() || p == n2.join("agent-runs").as_path() || p == l4.as_path()
+        })
+        .unwrap();
         assert_eq!(st, legacy);
         // Workspaces stay space-free regardless.
         let ws = resolve_workspace_home(&env).unwrap();
         assert!(!path_has_whitespace(&ws));
-        // Once the new dir exists it wins over the legacy one.
+        // Once the new dir holds state it wins over the legacy one.
         let st = resolve_state_home(&env, true, &|_| true).unwrap();
         assert_eq!(st, PathBuf::from("/Users/ab/.local/share/c8ctl-nano"));
         // Non-macOS never consults the legacy dir.
@@ -366,8 +394,13 @@ mod tests {
 
     #[test]
     fn whitespace_warning_names_path_and_override() {
-        let w = whitespace_warning(std::path::Path::new("/a b/c")).unwrap();
+        let w = whitespace_warning(std::path::Path::new("/a b/c"), WORK_WHITESPACE_REMEDY).unwrap();
         assert!(w.contains("/a b/c") && w.contains("C8CTL_NANO_HOME"));
-        assert!(whitespace_warning(std::path::Path::new("/ab/c")).is_none());
+        let d =
+            whitespace_warning(std::path::Path::new("/a b/c"), DAEMON_WHITESPACE_REMEDY).unwrap();
+        assert!(d.contains("--runs-dir") && !d.contains("C8CTL_NANO_HOME"));
+        assert!(
+            whitespace_warning(std::path::Path::new("/ab/c"), WORK_WHITESPACE_REMEDY).is_none()
+        );
     }
 }

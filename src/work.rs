@@ -243,7 +243,7 @@ pub async fn run(opts: WorkOptions) -> Result<()> {
         Ok(tail) => canon_anchor.join(tail),
         Err(_) => runs_dir,
     };
-    if let Some(w) = state::whitespace_warning(&runs_dir) {
+    if let Some(w) = state::whitespace_warning(&runs_dir, state::WORK_WHITESPACE_REMEDY) {
         eprintln!("⚠ {w}");
     }
     // Materialise the worker-namespace root. On Unix this MUST be the
