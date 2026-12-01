@@ -110,6 +110,8 @@ pub struct Probe {
     pub is_linux: bool,
     /// `dotnet --list-sdks` output, when dotnet ran.
     pub dotnet_sdks: Option<String>,
+    /// `dotnet --list-runtimes` output, when dotnet ran.
+    pub dotnet_runtimes: Option<String>,
     pub dotnet: Option<PathBuf>,
 }
 
@@ -122,16 +124,63 @@ fn find_on_path(bin: &str, path: Option<&OsString>) -> Option<PathBuf> {
     })
 }
 
+/// Upper bound for one doctor probe. The doctor runs synchronously at worker
+/// startup, so a stalled executable must never block the worker.
+pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn run_capture(exe: &Path, args: &[&str], path: Option<&OsString>) -> Option<String> {
+    run_capture_timeout(exe, args, path, PROBE_TIMEOUT)
+}
+
+/// Run `exe args`, returning stdout on success. A probe that exceeds
+/// `timeout` is killed and reaped and counts as a failed probe (`None`).
+fn run_capture_timeout(
+    exe: &Path,
+    args: &[&str],
+    path: Option<&OsString>,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(args).stdin(std::process::Stdio::null());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     if let Some(p) = path {
         cmd.env("PATH", p);
     }
-    let out = cmd.output().ok()?;
-    out.status
+    let mut child = cmd.spawn().ok()?;
+    // Drain stdout on a thread so a chatty probe cannot block on a full pipe.
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    // A grandchild may still hold the pipe open; never wait past the deadline.
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let out = rx
+        .recv_timeout(left.max(std::time::Duration::from_millis(100)))
+        .ok()?;
+    status
         .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .then(|| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Probe the host using the same PATH an agent job gets.
@@ -150,12 +199,16 @@ pub fn probe() -> Probe {
     let dotnet_sdks = dotnet
         .as_deref()
         .and_then(|d| run_capture(d, &["--list-sdks"], path.as_ref()));
+    let dotnet_runtimes = dotnet
+        .as_deref()
+        .and_then(|d| run_capture(d, &["--list-runtimes"], path.as_ref()));
     Probe {
         rustup,
         toolchains,
         mold: find_on_path("mold", path.as_ref()),
         is_linux: cfg!(target_os = "linux"),
         dotnet_sdks,
+        dotnet_runtimes,
         dotnet,
     }
 }
@@ -188,16 +241,55 @@ fn has_toolchain(list: &str, want: &str) -> bool {
     })
 }
 
-/// Agent jobs run `dotnet restore`/`build`/`test` on net8.0 projects, which
-/// need an SDK (a runtime alone cannot build). An 8.x SDK also bundles the
-/// net8.0 runtime the tests run on.
-fn has_dotnet8_sdk(sdks: &str) -> bool {
-    // `8.0.404 [/usr/share/dotnet/sdk]`
+/// net8.0 projects run on the `Microsoft.NETCore.App` 8.x runtime.
+fn has_dotnet8_runtime(runtimes: &str) -> bool {
+    // `Microsoft.NETCore.App 8.0.11 [/usr/share/dotnet/shared/Microsoft.NETCore.App]`
+    runtimes.lines().any(|l| {
+        let mut it = l.split_whitespace();
+        it.next() == Some("Microsoft.NETCore.App") && it.next().is_some_and(|v| v.starts_with("8."))
+    })
+}
+
+/// Building net8.0 projects needs an SDK of major 8 or newer (a .NET 10 SDK
+/// builds net8.0 targets; the runtime is checked separately).
+fn has_net8_capable_sdk(sdks: &str) -> bool {
+    // `10.0.100 [/usr/share/dotnet/sdk]`
     sdks.lines().any(|l| {
         l.split_whitespace()
             .next()
-            .is_some_and(|v| v.starts_with("8."))
+            .and_then(|v| v.split('.').next())
+            .and_then(|m| m.parse::<u32>().ok())
+            .is_some_and(|m| m >= 8)
     })
+}
+
+/// The dotnet root the worker actually uses: the directory of the resolved
+/// `dotnet` executable (following symlinks such as `/usr/bin/dotnet`).
+fn dotnet_root(dotnet: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(dotnet)
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// Install command for a .NET 8 component that lands where the worker finds
+/// it: into the existing dotnet root when there is one, otherwise into
+/// `/usr/local/share/dotnet` with `dotnet` linked onto the default PATH.
+fn dotnet_fix(root: Option<&Path>, runtime_only: bool) -> String {
+    let kind = if runtime_only {
+        " --runtime dotnet"
+    } else {
+        ""
+    };
+    let script = "curl -sSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh";
+    match root {
+        Some(r) => format!(
+            "{script} && sudo bash /tmp/dotnet-install.sh --channel 8.0{kind} --install-dir '{}'",
+            r.display()
+        ),
+        None => format!(
+            "{script} && sudo bash /tmp/dotnet-install.sh --channel 8.0{kind} --install-dir /usr/local/share/dotnet && sudo ln -sf /usr/local/share/dotnet/dotnet /usr/local/bin/dotnet"
+        ),
+    }
 }
 
 /// Evaluate a probe into checks.
@@ -248,20 +340,38 @@ pub fn evaluate(p: &Probe, wanted: &[String]) -> Vec<Check> {
                 .then(|| "sudo apt-get install -y mold".into()),
         });
     }
-    let ok = p.dotnet_sdks.as_deref().is_some_and(has_dotnet8_sdk);
+    let root = p.dotnet.as_deref().and_then(dotnet_root);
+    let missing = |what: &str| {
+        if p.dotnet.is_none() {
+            "dotnet not on the job PATH".to_string()
+        } else {
+            format!("{what} not installed")
+        }
+    };
+    let ok = p
+        .dotnet_runtimes
+        .as_deref()
+        .is_some_and(has_dotnet8_runtime);
     checks.push(Check {
-        name: ".NET 8 SDK".into(),
+        name: ".NET 8 runtime".into(),
         ok,
         detail: if ok {
             "installed".into()
-        } else if p.dotnet.is_none() {
-            "dotnet not on the job PATH".into()
         } else {
-            "no .NET 8.x SDK installed (`dotnet --list-sdks`)".into()
+            missing("Microsoft.NETCore.App 8.x")
         },
-        fix: (!ok).then(|| {
-            "curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0".into()
-        }),
+        fix: (!ok).then(|| dotnet_fix(root.as_deref(), true)),
+    });
+    let ok = p.dotnet_sdks.as_deref().is_some_and(has_net8_capable_sdk);
+    checks.push(Check {
+        name: ".NET SDK (8+)".into(),
+        ok,
+        detail: if ok {
+            "installed".into()
+        } else {
+            missing("a .NET SDK >= 8")
+        },
+        fix: (!ok).then(|| dotnet_fix(root.as_deref(), false)),
     });
     checks
 }
@@ -356,37 +466,95 @@ mod tests {
             is_linux: true,
             dotnet: Some("/usr/bin/dotnet".into()),
             dotnet_sdks: Some("8.0.404 [/usr/share/dotnet/sdk]\n".into()),
+            dotnet_runtimes: Some("Microsoft.NETCore.App 8.0.11 [/x]\n".into()),
         };
         let checks = evaluate(&p, &wanted_toolchains(Some("1.99.0, ")));
         assert!(checks.iter().all(|c| c.ok), "{checks:?}");
     }
 
     #[test]
-    fn dotnet10_sdk_alone_is_not_net8() {
-        assert!(!has_dotnet8_sdk("10.0.100 [/x]\n"));
-        assert!(has_dotnet8_sdk("10.0.100 [/x]\n8.0.404 [/x]\n"));
+    fn sdk10_with_runtime8_passes() {
+        let p = Probe {
+            dotnet: Some("/usr/bin/dotnet".into()),
+            dotnet_sdks: Some("10.0.100 [/x/sdk]\n".into()),
+            dotnet_runtimes: Some("Microsoft.NETCore.App 8.0.11 [/x]\n".into()),
+            ..Default::default()
+        };
+        let checks = evaluate(&p, &[]);
+        assert!(
+            checks
+                .iter()
+                .filter(|c| c.name.contains(".NET"))
+                .all(|c| c.ok),
+            "{checks:?}"
+        );
     }
 
     #[test]
-    fn runtime_only_host_fails_and_fix_installs_sdk() {
-        // A host with only the runtime reports no SDKs.
+    fn runtime_and_sdk_detected_separately() {
+        assert!(!has_dotnet8_runtime("Microsoft.NETCore.App 10.0.0 [/x]\n"));
+        assert!(!has_dotnet8_runtime(
+            "Microsoft.AspNetCore.App 8.0.11 [/x]\n"
+        ));
+        assert!(has_dotnet8_runtime("Microsoft.NETCore.App 8.0.11 [/x]\n"));
+        assert!(!has_net8_capable_sdk("6.0.100 [/x]\n7.0.1 [/x]\n"));
+        assert!(has_net8_capable_sdk("8.0.404 [/x]\n"));
+        assert!(has_net8_capable_sdk("10.0.100 [/x]\n"));
+        assert!(!has_net8_capable_sdk("garbage\n"));
+    }
+
+    #[test]
+    fn runtime_only_host_fails_sdk_check() {
         let p = Probe {
-            rustup: None,
-            toolchains: None,
-            mold: None,
-            is_linux: false,
-            dotnet: Some("/usr/bin/dotnet".into()),
+            dotnet: Some("/nonexistent/dotnet".into()),
             dotnet_sdks: Some(String::new()),
+            dotnet_runtimes: Some("Microsoft.NETCore.App 8.0.11 [/x]\n".into()),
+            ..Default::default()
         };
-        let c = evaluate(&p, &[])
-            .into_iter()
-            .find(|c| c.name == ".NET 8 SDK")
-            .unwrap();
-        assert!(!c.ok);
-        let fix = c.fix.unwrap();
+        let checks = evaluate(&p, &[]);
+        let sdk = checks.iter().find(|c| c.name == ".NET SDK (8+)").unwrap();
+        assert!(!sdk.ok);
         assert!(
-            fix.contains("--channel 8.0") && !fix.contains("--runtime"),
-            "{fix}"
+            checks
+                .iter()
+                .find(|c| c.name == ".NET 8 runtime")
+                .unwrap()
+                .ok
         );
+    }
+
+    #[test]
+    fn dotnet_fix_targets_the_workers_dotnet_root() {
+        let f = dotnet_fix(Some(Path::new("/usr/lib/dotnet")), false);
+        assert!(
+            f.contains("--install-dir '/usr/lib/dotnet'") && !f.contains("--runtime"),
+            "{f}"
+        );
+        let f = dotnet_fix(None, true);
+        assert!(
+            f.contains("--runtime dotnet")
+                && f.contains("ln -sf /usr/local/share/dotnet/dotnet /usr/local/bin/dotnet"),
+            "{f}"
+        );
+    }
+
+    #[test]
+    fn probe_times_out_and_counts_as_failed() {
+        let start = std::time::Instant::now();
+        let out = run_capture_timeout(
+            Path::new("/bin/sh"),
+            &["-c", "sleep 30"],
+            None,
+            std::time::Duration::from_millis(200),
+        );
+        assert!(out.is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        let out = run_capture_timeout(
+            Path::new("/bin/sh"),
+            &["-c", "echo hi"],
+            None,
+            PROBE_TIMEOUT,
+        );
+        assert_eq!(out.as_deref(), Some("hi\n"));
     }
 }

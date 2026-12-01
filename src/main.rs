@@ -335,7 +335,7 @@ enum SupervisorCmd {
         profile: String,
     },
     /// Check the host toolchains agent jobs need (rustup, pinned Rust
-    /// toolchains, mold, .NET 8) and print install commands for missing ones.
+    /// toolchains, mold, .NET 8 runtime + SDK) and print install commands for missing ones.
     Doctor,
 }
 
