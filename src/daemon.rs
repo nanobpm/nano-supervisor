@@ -129,6 +129,9 @@ pub async fn run(opts: DaemonOptions) -> Result<()> {
     // no-follow hardening still inspects the real on-disk structure later).
     let runs_dir = crate::safecwd::normalize_run_path(&opts.runs_dir)
         .context("resolving absolute daemon runs-dir")?;
+    if let Some(w) = state::whitespace_warning(&runs_dir) {
+        log(&format!("warning: {w}"));
+    }
 
     // Every slot of this daemon connects through the PINNED profile — never
     // the ambient session — so a moved active profile cannot split the fleet.
