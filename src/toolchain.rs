@@ -140,6 +140,123 @@ pub struct Probe {
     pub dotnet: Option<PathBuf>,
     /// rustup's default host triple (`rustup show` "Default host:").
     pub rust_host: Option<String>,
+    /// Discovered executables built for another CPU architecture than this
+    /// host: `(tool, path, architectures found in its header)`. Such a tool is
+    /// treated as absent (never executed) and reported as a failed check.
+    pub foreign: Vec<(String, PathBuf, Vec<String>)>,
+}
+
+/// The CPU architecture this host runs, in Rust's `std::env::consts::ARCH`
+/// spelling.
+pub const HOST_ARCH: &str = std::env::consts::ARCH;
+
+/// CPU architectures an executable's ELF / Mach-O (incl. universal) header
+/// declares, in `std::env::consts::ARCH` spelling. `None` when the format is
+/// not recognised (e.g. a shell-script wrapper) — such a file is not judged.
+pub fn binary_arches(header: &[u8]) -> Option<Vec<String>> {
+    let u16le = |o: usize| {
+        header
+            .get(o..o + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let u16be = |o: usize| {
+        header
+            .get(o..o + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    let u32le = |o: usize| {
+        header
+            .get(o..o + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let u32be = |o: usize| {
+        header
+            .get(o..o + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let named = |a: &str| Some(vec![a.to_string()]);
+    if header.starts_with(b"\x7fELF") {
+        let machine = match header.get(5) {
+            Some(1) => u16le(18)?,
+            Some(2) => u16be(18)?,
+            _ => return None,
+        };
+        let class64 = header.get(4) == Some(&2);
+        return match machine {
+            3 => named("x86"),
+            62 => named("x86_64"),
+            40 => named("arm"),
+            183 => named("aarch64"),
+            243 if class64 => named("riscv64"),
+            243 => named("riscv32"),
+            8 => named(if class64 { "mips64" } else { "mips" }),
+            20 => named("powerpc"),
+            21 => named("powerpc64"),
+            22 => named("s390x"),
+            258 => named("loongarch64"),
+            other => named(&format!("elf-machine-{other}")),
+        };
+    }
+    fn macho(cpu: u32) -> String {
+        match cpu {
+            7 => "x86".into(),
+            0x0100_0007 => "x86_64".into(),
+            12 => "arm".into(),
+            0x0100_000c => "aarch64".into(),
+            0x0200_000c => "aarch64".into(), // arm64_32
+            18 => "powerpc".into(),
+            0x0100_0012 => "powerpc64".into(),
+            other => format!("macho-cpu-{other:#x}"),
+        }
+    }
+    match u32le(0)? {
+        // MH_MAGIC / MH_MAGIC_64 (little-endian file)
+        0xfeed_face | 0xfeed_facf => return Some(vec![macho(u32le(4)?)]),
+        _ => {}
+    }
+    match u32be(0)? {
+        0xfeed_face | 0xfeed_facf => Some(vec![macho(u32be(4)?)]),
+        // FAT_MAGIC / FAT_MAGIC_64 (always big-endian). Java class files share
+        // 0xcafebabe; their "count" (the class version) is far above any real
+        // universal binary's slice count.
+        m @ (0xcafe_babe | 0xcafe_babf) => {
+            let n = u32be(4)? as usize;
+            if n == 0 || n > 16 {
+                return None;
+            }
+            let stride = if m == 0xcafe_babe { 20 } else { 32 };
+            let mut v = Vec::new();
+            for i in 0..n {
+                v.push(macho(u32be(8 + i * stride)?));
+            }
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
+/// Header-declared architectures of the executable at `path` (symlinks
+/// followed), or `None` when unreadable / not a recognised binary.
+fn file_arches(path: &Path) -> Option<Vec<String>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 512];
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    binary_arches(&buf[..n])
+}
+
+/// `Some(arches)` when `path` is a recognised binary that cannot run natively
+/// on `host` (none of its slices is `host`).
+fn foreign_arches(path: &Path, host: &str) -> Option<Vec<String>> {
+    file_arches(path).filter(|a| !a.iter().any(|x| x == host))
 }
 
 fn find_on_path(bin: &str, path: Option<&OsString>) -> Option<PathBuf> {
@@ -206,9 +323,23 @@ fn run_capture_timeout(
     });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if std::time::Instant::now() < deadline => {
+        // Detect the leader's exit WITHOUT reaping it, so its pid stays
+        // reserved and the group identity stays verifiable while the group is
+        // killed below (issue #104): a probe that succeeds must not leave
+        // descendants running.
+        let exited = leader_exited(&mut child);
+        match exited {
+            Ok(true) => {
+                group.kill_group_if_ours();
+                match child.wait() {
+                    Ok(st) => break st,
+                    Err(_) => {
+                        group.disarm();
+                        return None;
+                    }
+                }
+            }
+            Ok(false) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(20))
             }
             _ => {
@@ -240,6 +371,39 @@ fn run_capture_timeout(
     status
         .success()
         .then(|| redact_secrets(&String::from_utf8_lossy(&out)))
+}
+
+/// Whether the probe leader has exited, without reaping it on Unix
+/// (`waitid(WNOWAIT)`), so the caller can still kill its process group under a
+/// verifiable identity before reaping.
+fn leader_exited(child: &mut std::process::Child) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        loop {
+            // SAFETY: zeroed siginfo_t is a valid out-param for waitid.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id() as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                // WNOHANG with no state change leaves si_pid == 0.
+                return Ok(unsafe { info.si_pid() } != 0);
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        child.try_wait().map(|s| s.is_some())
+    }
 }
 
 /// Bytes of probe stdout kept (head and tail halves); the rest is discarded
@@ -378,7 +542,26 @@ pub fn probe() -> Probe {
     let path = cargo_bin(home.as_deref(), cargo_home.as_deref())
         .and_then(|b| job_path(&b, inherited.as_ref()))
         .or(inherited);
-    let rustup = find_on_path("rustup", path.as_ref());
+    let mut foreign = Vec::new();
+    let mut native = |name: &str| {
+        let found = find_on_path(name, path.as_ref())?;
+        match foreign_arches(&found, HOST_ARCH) {
+            Some(arches) => {
+                foreign.push((name.to_string(), found, arches));
+                None
+            }
+            None => Some(found),
+        }
+    };
+    let rustup = native("rustup");
+    let dotnet = native("dotnet");
+    // mold is only required (and only checked) on Linux; elsewhere a stray
+    // foreign-arch mold on PATH must not fail the doctor.
+    let mold = if cfg!(target_os = "linux") {
+        native("mold")
+    } else {
+        None
+    };
     let toolchains = rustup
         .as_deref()
         .and_then(|r| run_capture(r, &["toolchain", "list"], path.as_ref()));
@@ -386,7 +569,6 @@ pub fn probe() -> Probe {
         .as_deref()
         .and_then(|r| run_capture(r, &["show"], path.as_ref()))
         .and_then(|o| parse_default_host(&o));
-    let dotnet = find_on_path("dotnet", path.as_ref());
     let dotnet_sdks = dotnet
         .as_deref()
         .and_then(|d| run_capture(d, &["--list-sdks"], path.as_ref()));
@@ -396,12 +578,13 @@ pub fn probe() -> Probe {
     Probe {
         rustup,
         toolchains,
-        mold: find_on_path("mold", path.as_ref()),
+        mold,
         is_linux: cfg!(target_os = "linux"),
         dotnet_sdks,
         dotnet_runtimes,
         dotnet,
         rust_host,
+        foreign,
     }
 }
 
@@ -615,6 +798,21 @@ pub fn evaluate(p: &Probe, wanted: &[String]) -> Vec<Check> {
         },
         fix: (!ok).then(|| dotnet_fix(root.as_deref(), false)),
     });
+    for (tool, path, arches) in &p.foreign {
+        checks.push(Check {
+            name: format!("{tool} architecture"),
+            ok: false,
+            detail: format!(
+                "{} is built for {} but this host is {HOST_ARCH}; it was ignored",
+                path.display(),
+                arches.join("/")
+            ),
+            fix: Some(format!(
+                "reinstall {tool} for {HOST_ARCH} (remove or replace {})",
+                shell_quote(&path.display().to_string())
+            )),
+        });
+    }
     checks
 }
 
@@ -729,6 +927,7 @@ mod tests {
             dotnet_sdks: Some("8.0.404 [/usr/share/dotnet/sdk]\n".into()),
             dotnet_runtimes: Some("Microsoft.NETCore.App 8.0.11 [/x]\n".into()),
             rust_host: Some("x86_64-unknown-linux-gnu".into()),
+            foreign: Vec::new(),
         };
         let checks = evaluate(&p, &wanted_toolchains(Some("1.99.0, ")));
         assert!(checks.iter().all(|c| c.ok), "{checks:?}");
@@ -902,6 +1101,97 @@ mod tests {
         assert!(!alive, "background helper {pid} survived the probe");
     }
 
+    fn elf(class: u8, data: u8, machine: u16) -> Vec<u8> {
+        let mut h = vec![0u8; 64];
+        h[..4].copy_from_slice(b"\x7fELF");
+        h[4] = class;
+        h[5] = data;
+        let m = if data == 1 {
+            machine.to_le_bytes()
+        } else {
+            machine.to_be_bytes()
+        };
+        h[18..20].copy_from_slice(&m);
+        h
+    }
+
+    #[test]
+    fn detects_elf_and_macho_architectures() {
+        assert_eq!(binary_arches(&elf(2, 1, 62)).unwrap(), ["x86_64"]);
+        assert_eq!(binary_arches(&elf(2, 1, 183)).unwrap(), ["aarch64"]);
+        assert_eq!(binary_arches(&elf(2, 2, 22)).unwrap(), ["s390x"]);
+        // Thin Mach-O 64 (little-endian on disk).
+        let mut m = 0xfeed_facfu32.to_le_bytes().to_vec();
+        m.extend(0x0100_000cu32.to_le_bytes());
+        assert_eq!(binary_arches(&m).unwrap(), ["aarch64"]);
+        // Universal binary with x86_64 + arm64 slices.
+        let mut fat = 0xcafe_babeu32.to_be_bytes().to_vec();
+        fat.extend(2u32.to_be_bytes());
+        for cpu in [0x0100_0007u32, 0x0100_000c] {
+            fat.extend(cpu.to_be_bytes());
+            fat.extend([0u8; 16]);
+        }
+        assert_eq!(binary_arches(&fat).unwrap(), ["x86_64", "aarch64"]);
+        // Scripts and Java class files are not judged.
+        assert_eq!(binary_arches(b"#!/bin/sh\nexec x\n"), None);
+        let mut class = 0xcafe_babeu32.to_be_bytes().to_vec();
+        class.extend([0, 0, 0, 65]);
+        assert_eq!(binary_arches(&class), None);
+    }
+
+    #[test]
+    fn wrong_arch_binary_is_rejected_and_reported() {
+        let dir = std::env::temp_dir().join(format!("nano-tc-arch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = if HOST_ARCH == "s390x" { 62 } else { 22 };
+        let bad = dir.join("rustup");
+        std::fs::write(&bad, elf(2, 2, other)).unwrap();
+        assert!(foreign_arches(&bad, HOST_ARCH).is_some());
+        let script = dir.join("dotnet");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        assert!(foreign_arches(&script, HOST_ARCH).is_none());
+        // The running test binary is native by definition.
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(foreign_arches(&me, HOST_ARCH), None, "{me:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let p = Probe {
+            foreign: vec![("rustup".into(), bad.clone(), vec!["s390x".into()])],
+            ..Default::default()
+        };
+        let checks = evaluate(&p, &[]);
+        let c = checks
+            .iter()
+            .find(|c| c.name == "rustup architecture")
+            .unwrap();
+        assert!(!c.ok && c.detail.contains("s390x") && c.detail.contains(HOST_ARCH));
+        assert!(!checks.iter().find(|c| c.name == "rustup").unwrap().ok);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_probe_reaps_nested_descendants_holding_no_pipe() {
+        let dir = std::env::temp_dir().join(format!("nano-tc-nest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidf = dir.join("pid");
+        // A grandchild (via a backgrounded subshell) detached from stdout.
+        let script = format!(
+            "( sleep 30 >/dev/null 2>&1 & echo $! > {} ) >/dev/null 2>&1; echo ok",
+            pidf.display()
+        );
+        let out = run_capture_timeout(Path::new("/bin/sh"), &["-c", &script], None, PROBE_TIMEOUT);
+        assert_eq!(out.as_deref(), Some("ok\n"));
+        let pid = std::fs::read_to_string(&pidf).unwrap().trim().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap()
+            .success();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!alive, "grandchild {pid} survived a successful probe");
+    }
+
     #[test]
     fn dotnet_fix_uses_private_temp_dir() {
         for f in [
@@ -940,14 +1230,31 @@ mod tests {
     fn probe_timeout_kills_descendants_holding_stdout() {
         let start = std::time::Instant::now();
         // The leader exits at once; a background descendant keeps stdout open.
+        // The group is killed as soon as the leader exits, so the probe
+        // neither hangs nor leaves the descendant running.
         let out = run_capture_timeout(
             Path::new("/bin/sh"),
             &["-c", "sleep 30 & echo $! ; exit 0"],
             None,
             std::time::Duration::from_millis(300),
         );
-        assert!(out.is_none());
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        let out = out.expect("probe must capture the leader's output");
+        let pid = out.trim();
+        assert!(
+            pid.parse::<u32>().is_ok(),
+            "unexpected probe output {pid:?}"
+        );
+        {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let alive = std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(!alive, "descendant {pid} survived the probe");
+        }
     }
 
     #[test]
