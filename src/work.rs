@@ -177,7 +177,9 @@ pub async fn run(opts: WorkOptions) -> Result<()> {
         ),
         None => {
             let ns = format!("rust-worker-{}", std::process::id());
-            match state::state_home() {
+            match state::workspace_home() {
+                // Workspaces use the space-free `workspace_home` (#100), not
+                // the possibly-legacy macOS `state_home`.
                 // Normalize the environment-derived state home (`$C8CTL_NANO_HOME`
                 // / `$HOME` / `$XDG_DATA_HOME`) BEFORE it becomes the anchor, so a
                 // `.`/leading-`..` in those variables is resolved consistently
@@ -241,6 +243,9 @@ pub async fn run(opts: WorkOptions) -> Result<()> {
         Ok(tail) => canon_anchor.join(tail),
         Err(_) => runs_dir,
     };
+    if let Some(w) = state::whitespace_warning(&runs_dir, state::WORK_WHITESPACE_REMEDY) {
+        eprintln!("⚠ {w}");
+    }
     // Materialise the worker-namespace root. On Unix this MUST be the
     // component-wise pinned create (`open_or_create_root_nofollow`), never a
     // path-based `create_dir_all` sandwiched between two no-follow checks:
