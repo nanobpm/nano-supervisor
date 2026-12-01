@@ -150,7 +150,15 @@ fn run_capture_timeout(
     if let Some(p) = path {
         cmd.env("PATH", p);
     }
+    // Own process group, so a timeout tears down wrapper descendants too
+    // (rustup/dotnet shims), not just the direct child.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().ok()?;
+    let mut group = crate::pdeath::GroupGuard::new(Some(child.id()));
     // Drain stdout on a thread so a chatty probe cannot block on a full pipe.
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -167,17 +175,27 @@ fn run_capture_timeout(
                 std::thread::sleep(std::time::Duration::from_millis(20))
             }
             _ => {
+                group.kill_group_if_ours();
                 let _ = child.kill();
                 let _ = child.wait();
+                group.disarm();
                 return None;
             }
         }
     };
     // A grandchild may still hold the pipe open; never wait past the deadline.
     let left = deadline.saturating_duration_since(std::time::Instant::now());
-    let out = rx
-        .recv_timeout(left.max(std::time::Duration::from_millis(100)))
-        .ok()?;
+    let out = match rx.recv_timeout(left.max(std::time::Duration::from_millis(100))) {
+        Ok(out) => out,
+        Err(_) => {
+            // A descendant still holds stdout: kill the group so it (and the
+            // reader thread blocked on it) do not leak.
+            group.kill_group_if_ours();
+            group.disarm();
+            return None;
+        }
+    };
+    group.disarm();
     status
         .success()
         .then(|| String::from_utf8_lossy(&out).into_owned())
@@ -237,8 +255,24 @@ fn has_toolchain(list: &str, want: &str) -> bool {
     // `rustup toolchain list` lines look like `1.99.0-x86_64-unknown-linux-gnu (default)`.
     list.lines().any(|l| {
         let name = l.split_whitespace().next().unwrap_or("");
-        name == want || name.starts_with(&format!("{want}-"))
+        name == want
+            || name
+                .strip_prefix(want)
+                .and_then(|r| r.strip_prefix('-'))
+                .is_some_and(is_host_triple)
     })
+}
+
+/// A rustup host-triple suffix (`x86_64-unknown-linux-gnu`), as opposed to a
+/// further channel qualifier such as a nightly date (`2026-06-26-x86_64-...`).
+fn is_host_triple(s: &str) -> bool {
+    let first = s.split('-').next().unwrap_or("");
+    s.contains('-') && !first.is_empty() && !first.chars().all(|c| c.is_ascii_digit())
+}
+
+/// POSIX single-quote a value for a copy-pasteable shell command.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// net8.0 projects run on the `Microsoft.NETCore.App` 8.x runtime.
@@ -280,14 +314,18 @@ fn dotnet_fix(root: Option<&Path>, runtime_only: bool) -> String {
     } else {
         ""
     };
-    let script = "curl -sSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh";
+    // Fresh private temp dir: a predictable shared /tmp path could be
+    // swapped by another local user before `sudo` runs it.
+    let fetch = "d=$(mktemp -d) && curl -sSfL https://dot.net/v1/dotnet-install.sh -o \"$d/dotnet-install.sh\"";
+    let run = format!("sudo bash \"$d/dotnet-install.sh\" --channel 8.0{kind}");
+    let cleanup = "; rc=$?; rm -rf \"$d\"; (exit $rc)";
     match root {
         Some(r) => format!(
-            "{script} && sudo bash /tmp/dotnet-install.sh --channel 8.0{kind} --install-dir '{}'",
-            r.display()
+            "{fetch} && {run} --install-dir {}{cleanup}",
+            shell_quote(&r.display().to_string())
         ),
         None => format!(
-            "{script} && sudo bash /tmp/dotnet-install.sh --channel 8.0{kind} --install-dir /usr/local/share/dotnet && sudo ln -sf /usr/local/share/dotnet/dotnet /usr/local/bin/dotnet"
+            "{fetch} && {run} --install-dir /usr/local/share/dotnet && sudo ln -sf /usr/local/share/dotnet/dotnet /usr/local/bin/dotnet{cleanup}"
         ),
     }
 }
@@ -323,7 +361,19 @@ pub fn evaluate(p: &Probe, wanted: &[String]) -> Vec<Check> {
             } else {
                 "not installed".into()
             },
-            fix: (!ok).then(|| format!("rustup toolchain install {t} --component rustfmt,clippy")),
+            fix: (!ok).then(|| {
+                // The probe PATH is not the operator's shell PATH: name the
+                // discovered rustup explicitly so the command runs as pasted.
+                let rustup = p
+                    .rustup
+                    .as_deref()
+                    .map(|r| shell_quote(&r.display().to_string()))
+                    .unwrap_or_else(|| "rustup".into());
+                format!(
+                    "{rustup} toolchain install {} --component rustfmt,clippy",
+                    shell_quote(t)
+                )
+            }),
         });
     }
     if p.is_linux {
@@ -380,6 +430,14 @@ pub fn evaluate(p: &Probe, wanted: &[String]) -> Vec<Check> {
 pub fn doctor() -> Vec<Check> {
     let extra = std::env::var("NANO_DOCTOR_RUST_TOOLCHAINS").ok();
     evaluate(&probe(), &wanted_toolchains(extra.as_deref()))
+}
+
+/// Log every missing check (never fatal). Called after the engine banner by
+/// both `work` and the fleet `daemon`.
+pub fn warn_missing() {
+    for c in doctor().iter().filter(|c| !c.ok) {
+        crate::runtime::log(&format!("toolchain doctor: {}", render(c)));
+    }
 }
 
 /// Render one check as a report line.
@@ -556,5 +614,62 @@ mod tests {
             PROBE_TIMEOUT,
         );
         assert_eq!(out.as_deref(), Some("hi\n"));
+    }
+
+    #[test]
+    fn dated_nightly_does_not_satisfy_undated_request() {
+        let list = "nightly-2026-06-26-x86_64-unknown-linux-gnu\n1.99.0-x86_64-unknown-linux-gnu\n";
+        assert!(!has_toolchain(list, "nightly"));
+        assert!(has_toolchain(list, "nightly-2026-06-26"));
+        assert!(has_toolchain(list, "1.99.0"));
+        assert!(has_toolchain("nightly-aarch64-apple-darwin\n", "nightly"));
+    }
+
+    #[test]
+    fn dotnet_fix_uses_private_temp_dir() {
+        for f in [
+            dotnet_fix(Some(Path::new("/usr/lib/dotnet")), false),
+            dotnet_fix(None, true),
+        ] {
+            assert!(!f.contains("/tmp/dotnet-install.sh"), "{f}");
+            assert!(
+                f.starts_with("d=$(mktemp -d)") && f.contains("rm -rf \"$d\""),
+                "{f}"
+            );
+        }
+        assert!(dotnet_fix(Some(Path::new("/o'x")), false).contains("'/o'\\''x'"));
+    }
+
+    #[test]
+    fn toolchain_fix_names_discovered_rustup() {
+        let p = Probe {
+            rustup: Some(PathBuf::from("/home/u/.cargo/bin/rustup")),
+            toolchains: Some(String::new()),
+            ..Default::default()
+        };
+        let checks = evaluate(&p, &["1.99.0".to_string()]);
+        let c = checks
+            .iter()
+            .find(|c| c.name == "rust toolchain 1.99.0")
+            .unwrap();
+        assert!(c
+            .fix
+            .as_deref()
+            .unwrap()
+            .starts_with("'/home/u/.cargo/bin/rustup' toolchain install"));
+    }
+
+    #[test]
+    fn probe_timeout_kills_descendants_holding_stdout() {
+        let start = std::time::Instant::now();
+        // The leader exits at once; a background descendant keeps stdout open.
+        let out = run_capture_timeout(
+            Path::new("/bin/sh"),
+            &["-c", "sleep 30 & echo $! ; exit 0"],
+            None,
+            std::time::Duration::from_millis(300),
+        );
+        assert!(out.is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }

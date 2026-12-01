@@ -99,6 +99,8 @@ pub async fn run(opts: DaemonOptions) -> Result<()> {
     // first start on a filesystem that rejects directory fsync still opens
     // with `engine: ...` (issue #41).
     pin::emit_deferred_warnings(&decision);
+    // #102: missing-toolchain warnings, after the engine banner.
+    crate::toolchain::warn_missing();
 
     log(&format!("reading hires from {}", config_path.display()));
     let all = state::read_hires_from(&config_path)?;
