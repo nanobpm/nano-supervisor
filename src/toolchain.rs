@@ -108,8 +108,8 @@ pub struct Probe {
     pub toolchains: Option<String>,
     pub mold: Option<PathBuf>,
     pub is_linux: bool,
-    /// `dotnet --list-runtimes` output, when dotnet ran.
-    pub dotnet_runtimes: Option<String>,
+    /// `dotnet --list-sdks` output, when dotnet ran.
+    pub dotnet_sdks: Option<String>,
     pub dotnet: Option<PathBuf>,
 }
 
@@ -147,15 +147,15 @@ pub fn probe() -> Probe {
         .as_deref()
         .and_then(|r| run_capture(r, &["toolchain", "list"], path.as_ref()));
     let dotnet = find_on_path("dotnet", path.as_ref());
-    let dotnet_runtimes = dotnet
+    let dotnet_sdks = dotnet
         .as_deref()
-        .and_then(|d| run_capture(d, &["--list-runtimes"], path.as_ref()));
+        .and_then(|d| run_capture(d, &["--list-sdks"], path.as_ref()));
     Probe {
         rustup,
         toolchains,
         mold: find_on_path("mold", path.as_ref()),
         is_linux: cfg!(target_os = "linux"),
-        dotnet_runtimes,
+        dotnet_sdks,
         dotnet,
     }
 }
@@ -188,11 +188,15 @@ fn has_toolchain(list: &str, want: &str) -> bool {
     })
 }
 
-fn has_dotnet8(runtimes: &str) -> bool {
-    // `Microsoft.NETCore.App 8.0.11 [/usr/share/dotnet/shared/...]`
-    runtimes.lines().any(|l| {
-        let mut it = l.split_whitespace();
-        it.next() == Some("Microsoft.NETCore.App") && it.next().is_some_and(|v| v.starts_with("8."))
+/// Agent jobs run `dotnet restore`/`build`/`test` on net8.0 projects, which
+/// need an SDK (a runtime alone cannot build). An 8.x SDK also bundles the
+/// net8.0 runtime the tests run on.
+fn has_dotnet8_sdk(sdks: &str) -> bool {
+    // `8.0.404 [/usr/share/dotnet/sdk]`
+    sdks.lines().any(|l| {
+        l.split_whitespace()
+            .next()
+            .is_some_and(|v| v.starts_with("8."))
     })
 }
 
@@ -244,20 +248,19 @@ pub fn evaluate(p: &Probe, wanted: &[String]) -> Vec<Check> {
                 .then(|| "sudo apt-get install -y mold".into()),
         });
     }
-    let ok = p.dotnet_runtimes.as_deref().is_some_and(has_dotnet8);
+    let ok = p.dotnet_sdks.as_deref().is_some_and(has_dotnet8_sdk);
     checks.push(Check {
-        name: ".NET 8 runtime".into(),
+        name: ".NET 8 SDK".into(),
         ok,
         detail: if ok {
             "installed".into()
         } else if p.dotnet.is_none() {
             "dotnet not on the job PATH".into()
         } else {
-            "Microsoft.NETCore.App 8.x not installed".into()
+            "no .NET 8.x SDK installed (`dotnet --list-sdks`)".into()
         },
         fix: (!ok).then(|| {
-            "curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0 --runtime dotnet"
-                .into()
+            "curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0".into()
         }),
     });
     checks
@@ -352,18 +355,38 @@ mod tests {
             mold: Some("/usr/bin/mold".into()),
             is_linux: true,
             dotnet: Some("/usr/bin/dotnet".into()),
-            dotnet_runtimes: Some(
-                "Microsoft.AspNetCore.App 8.0.1 [/x]\nMicrosoft.NETCore.App 8.0.11 [/x]\n".into(),
-            ),
+            dotnet_sdks: Some("8.0.404 [/usr/share/dotnet/sdk]\n".into()),
         };
         let checks = evaluate(&p, &wanted_toolchains(Some("1.99.0, ")));
         assert!(checks.iter().all(|c| c.ok), "{checks:?}");
     }
 
     #[test]
-    fn dotnet10_alone_is_not_net8() {
-        assert!(!has_dotnet8(
-            "Microsoft.NETCore.App 10.0.0 [/x]\nMicrosoft.AspNetCore.App 8.0.1 [/x]"
-        ));
+    fn dotnet10_sdk_alone_is_not_net8() {
+        assert!(!has_dotnet8_sdk("10.0.100 [/x]\n"));
+        assert!(has_dotnet8_sdk("10.0.100 [/x]\n8.0.404 [/x]\n"));
+    }
+
+    #[test]
+    fn runtime_only_host_fails_and_fix_installs_sdk() {
+        // A host with only the runtime reports no SDKs.
+        let p = Probe {
+            rustup: None,
+            toolchains: None,
+            mold: None,
+            is_linux: false,
+            dotnet: Some("/usr/bin/dotnet".into()),
+            dotnet_sdks: Some(String::new()),
+        };
+        let c = evaluate(&p, &[])
+            .into_iter()
+            .find(|c| c.name == ".NET 8 SDK")
+            .unwrap();
+        assert!(!c.ok);
+        let fix = c.fix.unwrap();
+        assert!(
+            fix.contains("--channel 8.0") && !fix.contains("--runtime"),
+            "{fix}"
+        );
     }
 }
