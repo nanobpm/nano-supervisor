@@ -42,10 +42,18 @@ use serde_json::json;
 /// instead let connections sit in its backlog and time out — a different,
 /// slower failure.)
 fn closed_port() -> u16 {
-    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
-    let port = l.local_addr().expect("local addr").port();
-    drop(l);
-    port
+    // A freed ephemeral port can be re-bound at once by a concurrently running
+    // test (macOS hands recently released ports out again quickly), so verify
+    // the port really refuses before returning it, retrying on a collision.
+    for _ in 0..32 {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let port = l.local_addr().expect("local addr").port();
+        drop(l);
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
+    panic!("could not find a closed loopback port after 32 attempts");
 }
 
 /// Register the fake-agent hire under `home` and spawn the worker-under-test

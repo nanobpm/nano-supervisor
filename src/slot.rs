@@ -3568,6 +3568,10 @@ fn build_agent_env(
     ] {
         env.push((k.to_string(), v.to_string()));
     }
+    // #102: toolchain env — `~/.cargo/bin` at the front of PATH and per-job
+    // writable NuGet/dotnet dirs under the run dir. Beneath the hire env so a
+    // hire can still override it.
+    env.extend(crate::toolchain::toolchain_env(run_dir));
     // Hire-configured env next, so reserved vars below can never be shadowed.
     for (k, v) in &cfg.hire.env {
         env.push((k.clone(), v.clone()));

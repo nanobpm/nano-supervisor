@@ -37,6 +37,7 @@ mod safecwd;
 mod saferoot;
 mod slot;
 mod state;
+mod toolchain;
 mod work;
 
 use std::path::{Component, Path, PathBuf};
@@ -333,6 +334,9 @@ enum SupervisorCmd {
         /// The hire to add.
         profile: String,
     },
+    /// Check the host toolchains agent jobs need (rustup, pinned Rust
+    /// toolchains, mold, .NET 8 runtime + SDK) and print install commands for missing ones.
+    Doctor,
 }
 
 /// `workforce` subcommands implemented on the Rust target.
@@ -645,6 +649,7 @@ async fn main() -> Result<()> {
             SupervisorCmd::Add { profile } => {
                 fleet::supervisor(fleet::SupervisorOp::Add { profile })
             }
+            SupervisorCmd::Doctor => toolchain::doctor_cmd(),
         },
         Cmd::Workforce { cmd } => match cmd {
             WorkforceCmd::List { name } => fleet::workforce_list(&name),

@@ -106,6 +106,10 @@ pub async fn run(opts: WorkOptions) -> Result<()> {
         pin::emit_deferred_warnings(decision);
     }
 
+    // #102: warn (never fail) about missing toolchains agent jobs need, with
+    // the exact install command. After the engine banner, which must lead.
+    crate::toolchain::warn_missing();
+
     let config_path = match opts.config_path.clone() {
         Some(p) => p,
         None => state::config_file().unwrap_or_else(|| {
