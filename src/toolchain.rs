@@ -140,13 +140,19 @@ fn run_capture_timeout(
     path: Option<&OsString>,
     timeout: std::time::Duration,
 ) -> Option<String> {
-    use std::io::Read;
     use std::process::Stdio;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // Scrubbed environment: a probe never sees the daemon's credentials
+    // (Camunda client secrets, GitHub tokens, ...). Only non-secret locator
+    // variables the toolchains need are passed through.
+    cmd.env_clear();
+    for (k, v) in probe_env(std::env::vars_os()) {
+        cmd.env(k, v);
+    }
     if let Some(p) = path {
         cmd.env("PATH", p);
     }
@@ -169,9 +175,7 @@ fn run_capture_timeout(
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        let _ = tx.send(buf);
+        let _ = tx.send(read_capped(&mut stdout, PROBE_OUTPUT_CAP));
     });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -202,9 +206,138 @@ fn run_capture_timeout(
         }
     };
     group.disarm();
+    // `out` is dropped when this returns: only the redacted copy survives.
     status
         .success()
-        .then(|| String::from_utf8_lossy(&out).into_owned())
+        .then(|| redact_secrets(&String::from_utf8_lossy(&out)))
+}
+
+/// Bytes of probe stdout kept (head and tail halves); the rest is discarded
+/// while streaming, so a runaway probe cannot exhaust daemon memory.
+pub const PROBE_OUTPUT_CAP: usize = 64 * 1024;
+
+/// Environment variables a probe may inherit: locators only, never secrets.
+const PROBE_ENV_ALLOW: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "DOTNET_ROOT",
+    "DOTNET_CLI_TELEMETRY_OPTOUT",
+];
+
+fn looks_secret_name(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "AUTH",
+        "API_KEY",
+        "PRIVATE",
+    ]
+    .iter()
+    .any(|w| n.contains(w))
+}
+
+/// The allow-listed subset of `vars`, minus anything credential-named.
+fn probe_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    vars.filter(|(k, _)| {
+        k.to_str()
+            .is_some_and(|k| PROBE_ENV_ALLOW.contains(&k) && !looks_secret_name(k))
+    })
+    .collect()
+}
+
+/// Read all of `r`, keeping at most `cap` bytes: the first `cap/2` and the
+/// last `cap/2`, with a truncation marker between them.
+fn read_capped(r: &mut impl std::io::Read, cap: usize) -> Vec<u8> {
+    let half = cap / 2;
+    let mut head = Vec::with_capacity(half.min(8192));
+    let mut tail = std::collections::VecDeque::<u8>::new();
+    let mut dropped = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = match r.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let mut data = &chunk[..n];
+        if head.len() < half {
+            let take = (half - head.len()).min(data.len());
+            head.extend_from_slice(&data[..take]);
+            data = &data[take..];
+        }
+        tail.extend(data);
+        while tail.len() > half {
+            tail.pop_front();
+            dropped = true;
+        }
+    }
+    if dropped {
+        head.extend_from_slice(b"\n...[probe output truncated]...\n");
+    }
+    head.extend(tail);
+    head
+}
+
+/// Mask credential-looking values: `NAME=value` / `NAME: value` where NAME
+/// looks secret, bearer tokens, and well-known token prefixes.
+pub(crate) fn redact_secrets(s: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "ghr_",
+        "github_pat_",
+        "sk-",
+        "xoxb-",
+        "AKIA",
+    ];
+    let mut out = String::with_capacity(s.len());
+    for (i, line) in s.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if let Some(pos) = line.find(['=', ':']) {
+            let key = line[..pos].trim().rsplit(' ').next().unwrap_or("");
+            if looks_secret_name(key) {
+                out.push_str(&line[..=pos]);
+                out.push_str("[REDACTED]");
+                continue;
+            }
+        }
+        let mut redact_next = false;
+        let words: Vec<String> = line
+            .split(' ')
+            .map(|w| {
+                let bearer = redact_next && !w.is_empty();
+                redact_next = w.eq_ignore_ascii_case("bearer");
+                if bearer
+                    || PREFIXES.iter().any(|p| {
+                        w.trim_start_matches(['"', '\'']).starts_with(p) && w.len() > p.len() + 8
+                    })
+                {
+                    "[REDACTED]".to_string()
+                } else {
+                    w.to_string()
+                }
+            })
+            .collect();
+        out.push_str(&words.join(" "));
+    }
+    out
 }
 
 /// Probe the host using the same PATH an agent job gets.
@@ -688,5 +821,60 @@ mod tests {
         );
         assert!(out.is_none());
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn probe_env_and_argv_carry_no_secrets() {
+        let vars = [
+            ("HOME", "/home/u"),
+            ("CAMUNDA_CLIENT_SECRET", "s3cr3t"),
+            ("GITHUB_TOKEN", "ghp_abcdefghijklmnop"),
+            ("ZEEBE_CLIENT_ID", "id"),
+            ("CARGO_HOME", "/c"),
+        ]
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let env = probe_env(vars.into_iter());
+        let names: Vec<_> = env.iter().map(|(k, _)| k.to_str().unwrap()).collect();
+        assert_eq!(names, ["HOME", "CARGO_HOME"]);
+        // End to end: the child sees neither the secret env nor any argv secret.
+        std::env::set_var("NANO_TEST_PROBE_SECRET_TOKEN", "leak-me-please");
+        let out = run_capture_timeout(
+            Path::new("/bin/sh"),
+            &["-c", "env; echo \"$0 $*\""],
+            None,
+            PROBE_TIMEOUT,
+        )
+        .unwrap();
+        assert!(!out.contains("leak-me-please"), "{out}");
+        assert!(!out.contains("NANO_TEST_PROBE_SECRET_TOKEN"), "{out}");
+    }
+
+    #[test]
+    fn redacts_credential_looking_output() {
+        let r = redact_secrets(
+            "ok 1.0\nGITHUB_TOKEN=abc\nAuthorization: Bearer xyz\nuse ghp_0123456789abcdef now",
+        );
+        assert!(
+            !r.contains("abc") && !r.contains("xyz") && !r.contains("ghp_0123"),
+            "{r}"
+        );
+        assert!(r.starts_with("ok 1.0\n"));
+    }
+
+    #[test]
+    fn ten_megabyte_probe_output_is_capped() {
+        let out = run_capture_timeout(
+            Path::new("/bin/sh"),
+            &[
+                "-c",
+                "echo HEAD; head -c 10485760 /dev/zero | tr '\\0' x; echo; echo TAIL",
+            ],
+            None,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(out.len() <= PROBE_OUTPUT_CAP + 64, "{}", out.len());
+        assert!(out.starts_with("HEAD\n") && out.ends_with("TAIL\n"));
+        assert!(out.contains("truncated"));
     }
 }
