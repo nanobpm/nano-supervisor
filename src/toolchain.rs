@@ -555,7 +555,13 @@ pub fn probe() -> Probe {
     };
     let rustup = native("rustup");
     let dotnet = native("dotnet");
-    let mold = native("mold");
+    // mold is only required (and only checked) on Linux; elsewhere a stray
+    // foreign-arch mold on PATH must not fail the doctor.
+    let mold = if cfg!(target_os = "linux") {
+        native("mold")
+    } else {
+        None
+    };
     let toolchains = rustup
         .as_deref()
         .and_then(|r| run_capture(r, &["toolchain", "list"], path.as_ref()));
@@ -1233,7 +1239,13 @@ mod tests {
             std::time::Duration::from_millis(300),
         );
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
-        if let Some(pid) = out.as_deref().map(str::trim) {
+        let out = out.expect("probe must capture the leader's output");
+        let pid = out.trim();
+        assert!(
+            pid.parse::<u32>().is_ok(),
+            "unexpected probe output {pid:?}"
+        );
+        {
             std::thread::sleep(std::time::Duration::from_millis(200));
             let alive = std::process::Command::new("kill")
                 .args(["-0", pid])
