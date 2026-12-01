@@ -440,6 +440,17 @@ pub fn warn_missing() {
     }
 }
 
+/// Run [`warn_missing`] on a detached background thread so slow or stalled
+/// probes never delay the caller (e.g. the daemon's control-socket readiness).
+pub fn spawn_warn_missing() {
+    let spawned = std::thread::Builder::new()
+        .name("toolchain-doctor".into())
+        .spawn(warn_missing);
+    if let Err(e) = spawned {
+        crate::runtime::log(&format!("toolchain doctor: could not start check: {e}"));
+    }
+}
+
 /// Render one check as a report line.
 pub fn render(c: &Check) -> String {
     match (&c.fix, c.ok) {
