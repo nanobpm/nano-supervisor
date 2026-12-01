@@ -157,8 +157,14 @@ fn run_capture_timeout(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    // Die with the caller: if the daemon exits mid-probe (the doctor runs on a
+    // detached thread), neither the timeout nor `group` below would run, so
+    // register the probe's group with the parent-death watchdog, as the
+    // ACP/pipe launch paths do.
     let mut child = cmd.spawn().ok()?;
     let mut group = crate::pdeath::GroupGuard::new(Some(child.id()));
+    #[cfg(unix)]
+    crate::pdeath::watch(child.id());
     // Drain stdout on a thread so a chatty probe cannot block on a full pipe.
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
