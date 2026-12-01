@@ -11,8 +11,9 @@
 //! - **.NET:** `dotnet restore` fails (NU1900) when `~/.nuget/packages` / the
 //!   NuGet http-cache are not writable from the agent sandbox.
 //!   [`toolchain_env`] points `NUGET_PACKAGES`, `NUGET_HTTP_CACHE_PATH` and
-//!   `DOTNET_CLI_HOME` at per-job directories under the run directory, which
-//!   is already inside the agent's writable root.
+//!   `DOTNET_CLI_HOME` at per-job directories inside the agent's workspace
+//!   (the sandbox's writable root): `<run>/repo/.git/nano-toolchain` for a
+//!   repository job (never tracked by git), else `<run>/toolchain`.
 //!
 //! [`doctor`] checks the host for the toolchains known repos pin and prints the
 //! exact install command for anything missing. It runs at worker startup (as
@@ -40,15 +41,39 @@ pub fn cargo_bin(home: Option<&Path>, cargo_home: Option<&Path>) -> Option<PathB
 /// the rustup proxy.
 pub fn job_path(cargo_bin: &Path, inherited: Option<&OsString>) -> Option<OsString> {
     let mut parts = vec![cargo_bin.to_path_buf()];
-    if let Some(p) = inherited {
-        parts.extend(std::env::split_paths(p).filter(|e| e != cargo_bin));
+    match inherited {
+        Some(p) => parts.extend(std::env::split_paths(p).filter(|e| e != cargo_bin)),
+        // An unset PATH means "the OS default search path"; exporting only
+        // cargo_bin would hide `sh`, `git` and system-installed hires.
+        None => parts.extend(
+            DEFAULT_SYSTEM_PATH
+                .iter()
+                .map(PathBuf::from)
+                .filter(|e| e != cargo_bin),
+        ),
     }
     std::env::join_paths(parts).ok()
 }
 
-/// Per-job writable NuGet / dotnet dirs under `run_dir`.
+/// System search dirs used when the daemon has no PATH at all.
+pub const DEFAULT_SYSTEM_PATH: &[&str] =
+    &["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// Per-job toolchain dir inside the agent's writable workspace. A repository
+/// job's workspace is `<run>/repo` (the sandbox grants it, not `<run>`), so
+/// use its `.git` dir: writable, and never part of the worktree. A job
+/// without a checkout runs in `<run>` itself.
+pub fn toolchain_root(run_dir: &Path) -> PathBuf {
+    let git_dir = run_dir.join("repo").join(".git");
+    match std::fs::symlink_metadata(&git_dir) {
+        Ok(m) if m.is_dir() => git_dir.join("nano-toolchain"),
+        _ => run_dir.join("toolchain"),
+    }
+}
+
+/// Per-job writable NuGet / dotnet dirs inside the agent workspace.
 pub fn dotnet_env(run_dir: &Path) -> Vec<(String, String)> {
-    let root = run_dir.join("toolchain");
+    let root = toolchain_root(run_dir);
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
     vec![
         ("NUGET_PACKAGES".into(), s(root.join("nuget/packages"))),
@@ -113,6 +138,8 @@ pub struct Probe {
     /// `dotnet --list-runtimes` output, when dotnet ran.
     pub dotnet_runtimes: Option<String>,
     pub dotnet: Option<PathBuf>,
+    /// rustup's default host triple (`rustup show` "Default host:").
+    pub rust_host: Option<String>,
 }
 
 fn find_on_path(bin: &str, path: Option<&OsString>) -> Option<PathBuf> {
@@ -205,6 +232,9 @@ fn run_capture_timeout(
             return None;
         }
     };
+    // A wrapper may have left a background helper that redirected stdout away
+    // from our pipe: tear the (identity-checked) group down before disarming.
+    group.kill_group_if_ours();
     group.disarm();
     // `out` is dropped when this returns: only the redacted copy survives.
     status
@@ -352,6 +382,10 @@ pub fn probe() -> Probe {
     let toolchains = rustup
         .as_deref()
         .and_then(|r| run_capture(r, &["toolchain", "list"], path.as_ref()));
+    let rust_host = rustup
+        .as_deref()
+        .and_then(|r| run_capture(r, &["show"], path.as_ref()))
+        .and_then(|o| parse_default_host(&o));
     let dotnet = find_on_path("dotnet", path.as_ref());
     let dotnet_sdks = dotnet
         .as_deref()
@@ -367,7 +401,16 @@ pub fn probe() -> Probe {
         dotnet_sdks,
         dotnet_runtimes,
         dotnet,
+        rust_host,
     }
+}
+
+/// `Default host: aarch64-apple-darwin` from `rustup show`.
+fn parse_default_host(out: &str) -> Option<String> {
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("Default host:"))
+        .map(|h| h.trim().to_string())
+        .filter(|h| is_host_triple(h))
 }
 
 /// Toolchains the doctor expects: the built-in list plus
@@ -390,15 +433,22 @@ pub fn wanted_toolchains(extra: Option<&str>) -> Vec<String> {
     v
 }
 
-fn has_toolchain(list: &str, want: &str) -> bool {
+fn has_toolchain(list: &str, want: &str, host: Option<&str>) -> bool {
     // `rustup toolchain list` lines look like `1.99.0-x86_64-unknown-linux-gnu (default)`.
     list.lines().any(|l| {
         let name = l.split_whitespace().next().unwrap_or("");
-        name == want
-            || name
-                .strip_prefix(want)
-                .and_then(|r| r.strip_prefix('-'))
-                .is_some_and(is_host_triple)
+        if name == want {
+            return true;
+        }
+        // An unqualified request resolves to rustup's default host: a
+        // toolchain for another host does not satisfy it.
+        if let Some(h) = host {
+            return name == format!("{want}-{h}");
+        }
+        // Host unknown: fall back to any host triple.
+        name.strip_prefix(want)
+            .and_then(|r| r.strip_prefix('-'))
+            .is_some_and(is_host_triple)
     })
 }
 
@@ -489,7 +539,10 @@ pub fn evaluate(p: &Probe, wanted: &[String]) -> Vec<Check> {
         },
     });
     for t in wanted {
-        let ok = p.toolchains.as_deref().is_some_and(|l| has_toolchain(l, t));
+        let ok = p
+            .toolchains
+            .as_deref()
+            .is_some_and(|l| has_toolchain(l, t, p.rust_host.as_deref()));
         checks.push(Check {
             name: format!("rust toolchain {t}"),
             ok,
@@ -675,6 +728,7 @@ mod tests {
             dotnet: Some("/usr/bin/dotnet".into()),
             dotnet_sdks: Some("8.0.404 [/usr/share/dotnet/sdk]\n".into()),
             dotnet_runtimes: Some("Microsoft.NETCore.App 8.0.11 [/x]\n".into()),
+            rust_host: Some("x86_64-unknown-linux-gnu".into()),
         };
         let checks = evaluate(&p, &wanted_toolchains(Some("1.99.0, ")));
         assert!(checks.iter().all(|c| c.ok), "{checks:?}");
@@ -769,10 +823,83 @@ mod tests {
     #[test]
     fn dated_nightly_does_not_satisfy_undated_request() {
         let list = "nightly-2026-06-26-x86_64-unknown-linux-gnu\n1.99.0-x86_64-unknown-linux-gnu\n";
-        assert!(!has_toolchain(list, "nightly"));
-        assert!(has_toolchain(list, "nightly-2026-06-26"));
-        assert!(has_toolchain(list, "1.99.0"));
-        assert!(has_toolchain("nightly-aarch64-apple-darwin\n", "nightly"));
+        assert!(!has_toolchain(list, "nightly", None));
+        assert!(has_toolchain(list, "nightly-2026-06-26", None));
+        assert!(has_toolchain(list, "1.99.0", None));
+        assert!(has_toolchain(
+            "nightly-aarch64-apple-darwin\n",
+            "nightly",
+            None
+        ));
+    }
+
+    #[test]
+    fn unqualified_toolchain_must_match_default_host() {
+        let list = "1.99.0-x86_64-apple-darwin\n";
+        assert!(!has_toolchain(list, "1.99.0", Some("aarch64-apple-darwin")));
+        assert!(has_toolchain(list, "1.99.0", Some("x86_64-apple-darwin")));
+        // Explicitly host-qualified requests stay exact.
+        assert!(has_toolchain(
+            list,
+            "1.99.0-x86_64-apple-darwin",
+            Some("aarch64-apple-darwin")
+        ));
+        assert!(!has_toolchain(
+            list,
+            "1.99.0-aarch64-apple-darwin",
+            Some("aarch64-apple-darwin")
+        ));
+        assert_eq!(
+            parse_default_host("Default host: aarch64-apple-darwin\nrustup home: /x\n").as_deref(),
+            Some("aarch64-apple-darwin")
+        );
+        assert_eq!(parse_default_host("nothing\n"), None);
+    }
+
+    #[test]
+    fn unset_path_keeps_system_defaults() {
+        let env = toolchain_env_from(Path::new("/runs/r1"), Some(Path::new("/h")), None, None);
+        let path = env.iter().find(|(n, _)| n == "PATH").unwrap().1.clone();
+        assert!(path.starts_with("/h/.cargo/bin:"), "{path}");
+        assert!(path.split(':').any(|d| d == "/usr/bin"), "{path}");
+        assert!(path.split(':').any(|d| d == "/bin"), "{path}");
+    }
+
+    #[test]
+    fn repo_job_toolchain_dirs_live_in_the_workspace_git_dir() {
+        let run = std::env::temp_dir().join(format!("nano-tc-{}", std::process::id()));
+        std::fs::create_dir_all(run.join("repo/.git")).unwrap();
+        let env = dotnet_env(&run);
+        for (_, v) in &env {
+            assert!(
+                v.starts_with(&*run.join("repo/.git/nano-toolchain").to_string_lossy()),
+                "{v}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&run);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_probe_reaps_background_helper() {
+        let dir = std::env::temp_dir().join(format!("nano-tc-bg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidf = dir.join("pid");
+        let script = format!(
+            "sleep 30 >/dev/null 2>&1 & echo $! > {}; echo ok",
+            pidf.display()
+        );
+        let out = run_capture_timeout(Path::new("/bin/sh"), &["-c", &script], None, PROBE_TIMEOUT);
+        assert_eq!(out.as_deref(), Some("ok\n"));
+        let pid = std::fs::read_to_string(&pidf).unwrap().trim().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap()
+            .success();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!alive, "background helper {pid} survived the probe");
     }
 
     #[test]
